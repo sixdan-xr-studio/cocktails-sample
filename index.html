@@ -1,0 +1,959 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>AR</title>
+  <!-- 8th Wall: 8-Frame (A-Frame від 8th Wall) + рушій XR (Image Targets) -->
+  <script crossorigin="anonymous" src="./external/8frame-1.5.0.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@8thwall/engine-binary@1/dist/xr.js" async crossorigin="anonymous" data-preload-chunks="slam"></script>
+  <script>
+    // Ціль 8th Wall: слухає xrimagefound / xrimageupdated / xrimagelost для
+    // зображення з іменем name, переносить позу на свою сутність і кидає
+    // targetFound / targetLost (як раніше mindar-image-target).
+    AFRAME.registerComponent('xr-image-target', {
+      schema: { name: { type: 'string' } },
+      init() {
+        this.el.object3D.visible = false;
+        this.found = false;
+        this.onFound = this.onFound.bind(this);
+        this.onLost = this.onLost.bind(this);
+        this.el.sceneEl.addEventListener('xrimagefound', this.onFound);
+        this.el.sceneEl.addEventListener('xrimageupdated', this.onFound);
+        this.el.sceneEl.addEventListener('xrimagelost', this.onLost);
+      },
+      remove() {
+        this.el.sceneEl.removeEventListener('xrimagefound', this.onFound);
+        this.el.sceneEl.removeEventListener('xrimageupdated', this.onFound);
+        this.el.sceneEl.removeEventListener('xrimagelost', this.onLost);
+      },
+      onFound({ detail }) {
+        if (detail.name !== this.data.name) return;
+        const obj = this.el.object3D;
+        obj.position.set(detail.position.x, detail.position.y, detail.position.z);
+        obj.quaternion.set(detail.rotation.x, detail.rotation.y, detail.rotation.z, detail.rotation.w);
+        obj.scale.set(detail.scale, detail.scale, detail.scale);
+        obj.visible = true;
+        if (!this.found) {
+          this.found = true;
+          this.el.emit('targetFound');
+        }
+      },
+      onLost({ detail }) {
+        if (detail.name !== this.data.name) return;
+        this.el.object3D.visible = false;
+        if (this.found) {
+          this.found = false;
+          this.el.emit('targetLost');
+        }
+      }
+    });
+
+    // Стабілізатор пози: читає "сиру" позу з source (xr-image-target)
+    // і віддає згладжену позу своїм дітям. Адаптивне згладжування (без заморожування,
+    // бо поза відносна до камери і "заморожений" контент ковзав би по маркеру):
+    //  - дрібне тремтіння (менше deadPos / deadRot) згладжується сильно (швидкість ~ follow);
+    //  - чим більший рух відносно цих порогів, тим швидше наздоганяємо (квадратично);
+    //  - критичний стрибок (critPos / critRot) - миттєво.
+    AFRAME.registerComponent('pose-stabilizer', {
+      schema: {
+        source:  { type: 'selector' },
+        deadPos: { default: 1 },   // поріг "тремтіння" позиції, % висоти цілі
+        deadRot: { default: 1 },   // поріг "тремтіння" повороту, градуси
+        follow:  { default: 6 },   // базова швидкість наздоганяння при тремтінні, 1/с
+        critPos: { default: 35 },  // "критичний" зсув, % висоти цілі
+        critRot: { default: 20 }   // "критичний" поворот, градуси
+      },
+      init() {
+        const T = AFRAME.THREE;
+        this.rawPos = new T.Vector3();
+        this.rawQuat = new T.Quaternion();
+        this.rawScale = new T.Vector3(1, 1, 1);
+        this.pos = new T.Vector3();
+        this.quat = new T.Quaternion();
+        this.scl = new T.Vector3(1, 1, 1);
+        this.hasPose = false;
+        this.el.object3D.visible = false;
+      },
+      tick(time, delta) {
+        const srcEl = this.data.source;
+        if (!srcEl) return;
+        const input = srcEl.object3D;
+        const out = this.el.object3D;
+
+        if (!input.visible) {            // маркер втрачено
+          out.visible = false;
+          this.hasPose = false;
+          return;
+        }
+        if (input.matrixAutoUpdate) input.updateMatrix();   // demo-режим
+        input.matrix.decompose(this.rawPos, this.rawQuat, this.rawScale);
+
+        if (!this.hasPose) {             // перше (або повторне) знаходження
+          this.pos.copy(this.rawPos);
+          this.quat.copy(this.rawQuat);
+          this.scl.copy(this.rawScale);
+          this.hasPose = true;
+        } else {
+          const d = this.data;
+          const dt = Math.min(delta || 16, 100) / 1000;
+          const unit = this.rawScale.x || 1;
+          const posErr = this.rawPos.distanceTo(this.pos) / unit * 100;
+          const rotErr = this.rawQuat.angleTo(this.quat) * 180 / Math.PI;
+
+          let a;
+          if (posErr > d.critPos || rotErr > d.critRot) {
+            a = 1;                       // критичний стрибок - одразу на місце
+          } else {
+            const motion = Math.max(posErr / Math.max(d.deadPos, 0.01),
+                                    rotErr / Math.max(d.deadRot, 0.01));
+            const rate = d.follow * (1 + motion * motion);
+            a = 1 - Math.exp(-rate * dt);
+          }
+          this.pos.lerp(this.rawPos, a);
+          this.quat.slerp(this.rawQuat, a);
+          this.scl.lerp(this.rawScale, a);
+        }
+
+        out.position.copy(this.pos);
+        out.quaternion.copy(this.quat);
+        out.scale.copy(this.scl);
+        out.visible = true;
+      }
+    });
+  </script>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; touch-action: none; }
+    #preload-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 10000;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      background: rgba(15, 15, 15, 0.88);
+      color: #fff;
+      font: 16px Arial, sans-serif;
+      text-align: center;
+    }
+    #preload-overlay[hidden] { display: none; }
+    #preload-panel { width: min(100%, 360px); }
+    #preload-progress { display: block; width: 100%; height: 18px; margin: 16px 0; }
+    #preload-error { color: #ffb3b3; }
+    #preload-retry { padding: 10px 18px; }
+    #demo-banner {
+      position: fixed;
+      top: max(12px, env(safe-area-inset-top));
+      left: 12px;
+      right: 12px;
+      z-index: 9999;
+      padding: 10px 14px;
+      border-radius: 8px;
+      background: rgba(15, 15, 15, 0.8);
+      color: #fff;
+      font: 14px Arial, sans-serif;
+      text-align: center;
+      pointer-events: none;
+    }
+    #tracking-toggle {
+      position: fixed;
+      top: max(60px, calc(env(safe-area-inset-top) + 48px));
+      right: 12px;
+      z-index: 9998;
+      width: 40px;
+      height: 40px;
+      padding: 0;
+      border: 0;
+      border-radius: 50%;
+      background: rgba(15, 15, 15, 0.88);
+      color: #fff;
+      font-size: 20px;
+      line-height: 40px;
+      touch-action: manipulation;
+    }
+    #tracking-toggle[aria-expanded="true"] { background: #2d6cdf; }
+    #tracking-controls[hidden] { display: none; }
+    #tracking-controls {
+      position: fixed;
+      top: max(108px, calc(env(safe-area-inset-top) + 96px));
+      right: 12px;
+      z-index: 9998;
+      width: min(280px, calc(100vw - 24px));
+      padding: 12px;
+      border-radius: 8px;
+      background: rgba(15, 15, 15, 0.88);
+      color: #fff;
+      font: 13px Arial, sans-serif;
+    }
+    #tracking-controls h2 { margin: 0 0 8px; font-size: 14px; }
+    .tracking-switch-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      min-height: 38px;
+    }
+    .tracking-switch-row input { width: 24px; height: 24px; margin: 0; }
+    .tracking-hint { color: #aaa; font-size: 11px; margin-bottom: 4px; }
+    .tracking-control-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 68px 32px 32px;
+      align-items: center;
+      gap: 6px;
+      min-height: 38px;
+    }
+    .tracking-control-row output { text-align: right; font-variant-numeric: tabular-nums; }
+    .tracking-control-row button {
+      min-width: 32px;
+      min-height: 32px;
+      border: 0;
+      border-radius: 5px;
+      background: #444;
+      color: #fff;
+      font-size: 18px;
+      touch-action: manipulation;
+    }
+    #sound-toggle {
+      position: fixed;
+      left: 50%;
+      bottom: max(16px, env(safe-area-inset-bottom));
+      z-index: 9999;
+      transform: translateX(-50%);
+      padding: 12px 18px;
+      border: 0;
+      border-radius: 999px;
+      background: rgba(15, 15, 15, 0.85);
+      color: #fff;
+      font: 16px Arial, sans-serif;
+    }
+    #sound-toggle[hidden] { display: none; }
+  </style>
+</head>
+<body>
+<div id="preload-overlay" role="status" aria-live="polite">
+  <div id="preload-panel">
+    <div id="preload-label">Підготовка зображень...</div>
+    <progress id="preload-progress" max="1" value="0"></progress>
+    <div id="preload-error" hidden></div>
+    <button id="preload-retry" type="button" hidden>Повторити завантаження</button>
+  </div>
+</div>
+<div id="demo-banner" role="status" hidden>
+  Демо трекінгу: натисни картку, щоб перевернути; свайпай, щоб змінити.
+</div>
+<button id="tracking-toggle" type="button" aria-expanded="true" aria-controls="tracking-controls" aria-label="Сховати налаштування трекінгу" title="Налаштування">&#9881;</button>
+<section id="tracking-controls" aria-label="Налаштування трекінгу">
+  <h2>Трекінг</h2>
+  <label class="tracking-switch-row">
+    <span>SLAM (простір)</span>
+    <input id="slam-toggle" type="checkbox">
+  </label>
+  <div class="tracking-hint">Перемикання перезавантажує сторінку</div>
+  <h2 style="margin-top:10px">Стабілізація</h2>
+  <div class="tracking-control-row">
+    <span>stabPos, %</span>
+    <output data-tracking-value="stabPos" aria-live="polite"></output>
+    <button type="button" data-tracking-setting="stabPos" data-direction="-1" aria-label="Зменшити stabPos" disabled>-</button>
+    <button type="button" data-tracking-setting="stabPos" data-direction="1" aria-label="Збільшити stabPos" disabled>+</button>
+  </div>
+  <div class="tracking-control-row">
+    <span>stabRot, °</span>
+    <output data-tracking-value="stabRot" aria-live="polite"></output>
+    <button type="button" data-tracking-setting="stabRot" data-direction="-1" aria-label="Зменшити stabRot" disabled>-</button>
+    <button type="button" data-tracking-setting="stabRot" data-direction="1" aria-label="Збільшити stabRot" disabled>+</button>
+  </div>
+  <div class="tracking-control-row">
+    <span>stabFollow</span>
+    <output data-tracking-value="stabFollow" aria-live="polite"></output>
+    <button type="button" data-tracking-setting="stabFollow" data-direction="-1" aria-label="Зменшити stabFollow" disabled>-</button>
+    <button type="button" data-tracking-setting="stabFollow" data-direction="1" aria-label="Збільшити stabFollow" disabled>+</button>
+  </div>
+</section>
+<button id="sound-toggle" type="button" aria-pressed="false" hidden>Увімкнути звук</button>
+<!-- xrweb додається з коду (startAR), коли медіа вже завантажене -->
+<a-scene vr-mode-ui="enabled: false"
+         device-orientation-permission-ui="enabled: false">
+
+    <a-assets>
+      <img id="1_1_back" src="./1_back.png">
+      <img id="2_1_back" src="./2_back.png">
+      <img id="3_1_back" src="./3_back.png">
+      <video id="sequence-video-1" src="./1.mp4" muted playsinline crossorigin="anonymous" preload="auto"></video>
+      <video id="sequence-video-2" src="./2.mp4" muted playsinline crossorigin="anonymous" preload="auto"></video>
+      <video id="sequence-video-3" src="./3.mp4" muted playsinline crossorigin="anonymous" preload="auto"></video>
+    </a-assets>
+
+    <a-camera position="0 0 0" look-controls="enabled: false"
+              cursor="fuse: false; rayOrigin: mouse;"
+              raycaster="far: 10000; objects: .clickable"></a-camera>
+
+    <!-- сирий трекінг 8th Wall: з нього лише читається поза.
+         Ціль image-targets/bottle-tag.json (Marker20.png, низ 1188x1584): висота = 1, ширина = 0.75 -->
+    <a-entity id="target" xr-image-target="name: bottle-tag"></a-entity>
+
+    <!-- стабілізований корінь: сюди переїхав весь контент -->
+    <a-entity id="stable-root" pose-stabilizer="source: #target">
+      <!-- картка по центру QR: зсув і масштаб пораховані з координат QR у Marker20.png
+           (1.6 x ширина QR / висота цілі = 0.47) -->
+      <a-entity id="container" position="0.0035 -0.0691 0" scale="0.47 0.47 0.47">
+        <a-image id="card-a" class="clickable" src="#1_1_back"
+                 material="transparent: true; opacity: 1; depthWrite: false"
+                 position="0 0 0" width="1" height="1.481"></a-image>
+        <a-image id="card-b" class="clickable" src="#1_1_back"
+                 material="transparent: true; opacity: 0; depthWrite: false"
+                 position="0 0 -0.001" width="1" height="1.481"></a-image>
+        <a-video id="sequence-a" class="clickable" src="#sequence-video-1"
+                 material="shader: flat; transparent: true; opacity: 1; depthWrite: false"
+                 position="0 0 0.001" width="1" height="1.481"></a-video>
+        <a-video id="sequence-b" class="clickable" src="#sequence-video-1"
+                 material="shader: flat; transparent: true; opacity: 0; depthWrite: false"
+                 position="0 0 0" width="1" height="1.481"></a-video>
+      </a-entity>
+    </a-entity>
+  </a-scene>
+
+  <script>
+    const sets = ['1_1', '2_1', '3_1'];
+    let setIdx = 0;
+    let side = 'front';
+    let markerVisible = false;
+    let isTransitioning = false;
+
+    const cards = [document.getElementById('card-a'), document.getElementById('card-b')];
+    const sequenceCards = [
+      document.getElementById('sequence-a'),
+      document.getElementById('sequence-b')
+    ];
+    const sequenceVideos = [
+      document.getElementById('sequence-video-1'),
+      document.getElementById('sequence-video-2'),
+      document.getElementById('sequence-video-3')
+    ];
+    const target = document.getElementById('target');
+    const preloadOverlay = document.getElementById('preload-overlay');
+    const preloadLabel = document.getElementById('preload-label');
+    const preloadProgress = document.getElementById('preload-progress');
+    const preloadError = document.getElementById('preload-error');
+    const preloadRetry = document.getElementById('preload-retry');
+    const demoBanner = document.getElementById('demo-banner');
+    const soundToggle = document.getElementById('sound-toggle');
+    const demoMode = new URLSearchParams(window.location.search).get('demo') === '1';
+    const scene = document.querySelector('a-scene');
+    const trackingControls = document.getElementById('tracking-controls');
+    const stableRoot = document.getElementById('stable-root');
+    // 8th Wall сам згладжує позу, тому наш стабілізатор за замовчуванням легкий
+    const trackingSettingDefinitions = [
+      { key: 'stabPos', step: 0.25, minimum: 0.25, decimals: 2, initial: 0.5 },
+      { key: 'stabRot', step: 0.25, minimum: 0.25, decimals: 2, initial: 0.5 },
+      { key: 'stabFollow', step: 1, minimum: 1, decimals: 0, initial: 12 }
+    ];
+    let trackingSettings = null;
+    let activeTrackingPress = null;
+    let suppressedTrackingClick = null;
+    let activeCard = cards[0];
+    let transitionTarget = null;
+    let transitionMode = null;
+    let isPreloading = false;
+    let assetsReady = false;
+    let arStarted = false;
+    let soundEnabled = false;
+    const pendingVideoResets = new WeakMap();
+    // ---- що робить кожен напрямок свайпу (міняй тут) ----
+    const SWIPE_ACTIONS = {
+      left:  'nextSet',
+      right: 'prevSet',
+      up:    'flip',
+      down:  'flip'
+    };
+
+    function renderTrackingSettings() {
+      trackingSettingDefinitions.forEach(({ key, decimals }) => {
+        const output = trackingControls.querySelector(`[data-tracking-value="${key}"]`);
+        if (!output) throw new Error(`Tracking setting display is missing: ${key}`);
+        output.textContent = trackingSettings[key].toFixed(decimals);
+      });
+    }
+
+    function initializeTrackingSettings() {
+      trackingSettings = Object.fromEntries(
+        trackingSettingDefinitions.map(({ key, initial }) => [key, initial])
+      );
+      renderTrackingSettings();
+      applyTrackingSettings();
+      trackingControls.querySelectorAll('button').forEach(button => {
+        button.disabled = false;
+      });
+    }
+
+    function applyTrackingSettings() {
+      stableRoot.setAttribute('pose-stabilizer', 'deadPos', trackingSettings.stabPos);
+      stableRoot.setAttribute('pose-stabilizer', 'deadRot', trackingSettings.stabRot);
+      stableRoot.setAttribute('pose-stabilizer', 'follow', trackingSettings.stabFollow);
+    }
+
+    function adjustTrackingSetting(button) {
+      const definition = trackingSettingDefinitions.find(
+        setting => setting.key === button.dataset.trackingSetting
+      );
+      if (!definition) throw new Error(`Unknown tracking setting: ${button.dataset.trackingSetting}`);
+
+      const precision = 10 ** definition.decimals;
+      const direction = Number(button.dataset.direction);
+      trackingSettings[definition.key] = Math.max(
+        definition.minimum,
+        Math.round((trackingSettings[definition.key] + direction * definition.step) * precision) / precision
+      );
+      renderTrackingSettings();
+      applyTrackingSettings();
+    }
+
+    function stopTrackingRepeat(event) {
+      if (!activeTrackingPress ||
+          (event && event.pointerId !== activeTrackingPress.pointerId)) return;
+
+      const press = activeTrackingPress;
+      window.clearTimeout(press.delayTimer);
+      window.clearInterval(press.repeatTimer);
+      activeTrackingPress = null;
+      if (press.didRepeat) {
+        suppressedTrackingClick = { button: press.button, expiresAt: performance.now() + 500 };
+      }
+    }
+
+    trackingControls.addEventListener('pointerdown', event => {
+      const button = event.target.closest('button[data-tracking-setting]');
+      if (!button || button.disabled || !event.isPrimary ||
+          (event.pointerType === 'mouse' && event.button !== 0)) return;
+
+      stopTrackingRepeat();
+      const press = {
+        button,
+        pointerId: event.pointerId,
+        didRepeat: false,
+        delayTimer: 0,
+        repeatTimer: 0
+      };
+      activeTrackingPress = press;
+      press.delayTimer = window.setTimeout(() => {
+        if (activeTrackingPress !== press) return;
+        press.didRepeat = true;
+        adjustTrackingSetting(button);
+        press.repeatTimer = window.setInterval(() => {
+          if (activeTrackingPress === press) adjustTrackingSetting(button);
+        }, 100);
+      }, 1000);
+    });
+
+    document.addEventListener('pointerup', stopTrackingRepeat, true);
+    document.addEventListener('pointercancel', stopTrackingRepeat, true);
+    window.addEventListener('blur', () => {
+      stopTrackingRepeat();
+      suppressedTrackingClick = null;
+    });
+
+    trackingControls.addEventListener('click', event => {
+      const button = event.target.closest('button[data-tracking-setting]');
+      if (!button) return;
+
+      if (event.detail > 0 && suppressedTrackingClick) {
+        const shouldSuppress = suppressedTrackingClick.button === button &&
+          performance.now() <= suppressedTrackingClick.expiresAt;
+        suppressedTrackingClick = null;
+        if (shouldSuppress) {
+          event.preventDefault();
+          return;
+        }
+      }
+      adjustTrackingSetting(button);
+    });
+    ['pointerdown', 'pointerup', 'pointercancel'].forEach(eventName => {
+      trackingControls.addEventListener(eventName, event => event.stopPropagation());
+    });
+    if (scene.hasLoaded) initializeTrackingSettings();
+
+    // ---- показати / сховати панель налаштувань ----
+    const trackingToggle = document.getElementById('tracking-toggle');
+    const PANEL_KEY = 'trackingPanelHidden';
+
+    function setPanelVisible(visible, remember = true) {
+      trackingControls.hidden = !visible;
+      trackingToggle.setAttribute('aria-expanded', String(visible));
+      trackingToggle.setAttribute('aria-label',
+        visible ? 'Сховати налаштування трекінгу' : 'Показати налаштування трекінгу');
+      if (!visible) stopTrackingRepeat();
+      if (remember) {
+        try { localStorage.setItem(PANEL_KEY, visible ? '0' : '1'); } catch (error) { /* сховище недоступне */ }
+      }
+    }
+
+    trackingToggle.addEventListener('click', () => setPanelVisible(trackingControls.hidden));
+    ['pointerdown', 'pointerup', 'pointercancel'].forEach(eventName => {
+      trackingToggle.addEventListener(eventName, event => event.stopPropagation());
+    });
+
+    // ---- SLAM: рушій не вмикає його на льоту, тому зберігаємо вибір і перезавантажуємо ----
+    const SLAM_KEY = 'slamEnabled';
+    const slamToggle = document.getElementById('slam-toggle');
+    let slamEnabled = false;
+    try { slamEnabled = localStorage.getItem(SLAM_KEY) === '1'; } catch (error) { /* ігноруємо */ }
+    slamToggle.checked = slamEnabled;
+    slamToggle.addEventListener('change', () => {
+      try {
+        localStorage.setItem(SLAM_KEY, slamToggle.checked ? '1' : '0');
+      } catch (error) {
+        slamToggle.checked = slamEnabled;
+        console.error('Unable to save the SLAM setting.', error);
+        return;
+      }
+      window.location.reload();
+    });
+
+    let panelHiddenBefore = false;
+    try { panelHiddenBefore = localStorage.getItem(PANEL_KEY) === '1'; } catch (error) { /* ігноруємо */ }
+    if (panelHiddenBefore) setPanelVisible(false, false);
+
+    const actions = {
+      nextSet() { setIdx = (setIdx + 1) % sets.length; side = 'front'; },
+      prevSet() { setIdx = (setIdx - 1 + sets.length) % sets.length; side = 'front'; },
+      flip()    { side = side === 'front' ? 'back' : 'front'; }
+    };
+
+    function render(card) {
+      const id = `${sets[setIdx]}_back`;
+      const img = document.getElementById(id);
+      const video = sequenceVideos[setIdx];
+      const cardIndex = cards.indexOf(card);
+      const height = video.videoWidth && video.videoHeight
+        ? video.videoHeight / video.videoWidth
+        : (img && img.naturalWidth ? img.naturalHeight / img.naturalWidth : 1.481);
+      card.setAttribute('src', '#' + id);
+      card.setAttribute('width', 1);
+      card.setAttribute('height', height);
+      sequenceCards[cardIndex].setAttribute('width', 1);
+      sequenceCards[cardIndex].setAttribute('height', height);
+      card.setAttribute('material', 'opacity', side === 'back' ? 1 : 0);
+      sequenceCards[cardIndex].setAttribute('src', `#${video.id}`);
+      sequenceCards[cardIndex].setAttribute('material', 'opacity', side === 'front' ? 1 : 0);
+    }
+
+    function animateFade(card, name, from, to, duration = 250) {
+      card.removeAttribute(`animation__${name}`);
+      card.setAttribute(`animation__${name}`,
+        `property: material.opacity; from: ${from}; to: ${to}; dur: ${duration}; easing: easeInOutQuad`);
+    }
+
+    function playSequence(cardIndex) {
+      if (!markerVisible || side !== 'front' || isTransitioning) return;
+      const video = sequenceVideos[setIdx];
+      sequenceVideos.forEach(item => {
+        if (item !== video) item.pause();
+      });
+      const pendingReset = pendingVideoResets.get(video);
+      if (pendingReset) {
+        pendingReset.then(() => {
+          if (markerVisible && side === 'front' && !isTransitioning && sequenceVideos[setIdx] === video) {
+            playSequence(cardIndex);
+          }
+        }, error => {
+          console.error('Unable to reset the video before playback.', error);
+        });
+        return;
+      }
+      // ролик уже дограв: лишаємо останній кадр, а не запускаємо з початку
+      if (video.ended) return;
+      video.muted = !soundEnabled;
+      video.play().catch(error => {
+        console.error(`Unable to play ${video.currentSrc || video.src}.`, error);
+      });
+    }
+
+    function stopSequence() {
+      sequenceVideos.forEach(video => video.pause());
+    }
+
+    function resetSequence(video = sequenceVideos[setIdx]) {
+      const pendingReset = pendingVideoResets.get(video);
+      if (pendingReset) return pendingReset;
+
+      video.pause();
+      if (video.readyState >= HTMLMediaElement.HAVE_METADATA &&
+          video.currentTime === 0 && !video.seeking) return Promise.resolve();
+
+      let resolveReset;
+      let rejectReset;
+      const reset = new Promise((resolve, reject) => {
+        resolveReset = resolve;
+        rejectReset = reject;
+      });
+      pendingVideoResets.set(video, reset);
+
+      const cleanup = () => {
+        video.removeEventListener('loadedmetadata', seekToStart);
+        video.removeEventListener('seeked', finishReset);
+        video.removeEventListener('error', failReset);
+        pendingVideoResets.delete(video);
+      };
+      const finishReset = () => {
+        if (video.seeking || video.currentTime !== 0) return;
+        cleanup();
+        resolveReset();
+      };
+      const failReset = () => {
+        cleanup();
+        rejectReset(video.error || new Error(`Unable to reset ${video.currentSrc || video.src}.`));
+      };
+      const seekToStart = () => {
+        if (video.readyState < HTMLMediaElement.HAVE_METADATA) return;
+        if (video.currentTime === 0 && !video.seeking) {
+          finishReset();
+          return;
+        }
+        try {
+          video.currentTime = 0;
+          finishReset();
+        } catch (error) {
+          cleanup();
+          rejectReset(error);
+        }
+      };
+
+      video.addEventListener('loadedmetadata', seekToStart);
+      video.addEventListener('seeked', finishReset);
+      video.addEventListener('error', failReset);
+      seekToStart();
+      return reset;
+    }
+
+    async function preloadMedia() {
+      if (isPreloading) return;
+      isPreloading = true;
+      preloadOverlay.hidden = false;
+      preloadProgress.hidden = false;
+      preloadError.hidden = true;
+      preloadRetry.hidden = true;
+      preloadRetry.disabled = true;
+      preloadRetry.textContent = 'Повторити завантаження';
+
+      const images = ['1_1_back', '2_1_back', '3_1_back']
+        .map(id => document.getElementById(id));
+      // ролики качаємо повністю наперед: інакше при свайпі картка зникає,
+      // поки підвантажується наступне відео (iOS ігнорує preload="auto")
+      const pendingVideos = sequenceVideos.filter(video => !video.src.startsWith('blob:'));
+      const total = images.length + pendingVideos.length;
+      const failures = [];
+      let completed = 0;
+      const updateProgress = () => {
+        preloadProgress.value = completed;
+        preloadLabel.textContent = `Завантаження: ${completed} / ${total}`;
+      };
+      preloadProgress.max = total;
+      updateProgress();
+      const preloadImage = async media => {
+        try {
+          await media.decode();
+        } catch (error) {
+          failures.push(error.message);
+        } finally {
+          completed++;
+          updateProgress();
+        }
+      };
+      const preloadVideo = async video => {
+        try {
+          const response = await fetch(video.getAttribute('src'), {
+            headers: { 'ngrok-skip-browser-warning': '1' }
+          });
+          if (!response.ok) throw new Error(`${video.getAttribute('src')}: HTTP ${response.status}`);
+          const blob = await response.blob();
+          video.src = URL.createObjectURL(blob);
+          video.load();
+        } catch (error) {
+          failures.push(error.message);
+        } finally {
+          completed++;
+          updateProgress();
+        }
+      };
+      await Promise.all([...images.map(preloadImage), ...pendingVideos.map(preloadVideo)]);
+      isPreloading = false;
+      preloadRetry.disabled = false;
+      if (failures.length) {
+        console.error('Some media failed to preload:', failures);
+        preloadLabel.textContent = `Не вдалося завантажити ${failures.length} з ${total} файлів.`;
+        preloadError.textContent = 'Перевірте з’єднання та повторіть спробу.';
+        preloadError.hidden = false;
+        preloadRetry.hidden = false;
+        return;
+      }
+
+      assetsReady = true;
+      startAR();
+    }
+
+    function startAR() {
+      if (arStarted) return;
+      if (demoMode) {
+        try {
+          target.removeAttribute('xr-image-target');
+          target.object3D.matrixAutoUpdate = true;
+          target.setAttribute('position', '0 0 -2');
+          target.object3D.updateMatrixWorld(true);
+          target.setAttribute('visible', true);
+          markerVisible = true;
+          arStarted = true;
+          preloadOverlay.hidden = true;
+          demoBanner.hidden = false;
+          soundToggle.hidden = false;
+          playSequence(cards.indexOf(activeCard));
+        } catch (error) {
+          arStarted = false;
+          preloadLabel.textContent = 'Не вдалося запустити демо.';
+          preloadError.textContent = error.message;
+          preloadError.hidden = false;
+          preloadRetry.textContent = 'Повторити запуск демо';
+          preloadRetry.hidden = false;
+          console.error('Unable to start tracking demo.', error);
+        }
+        return;
+      }
+      preloadOverlay.hidden = false;
+      preloadLabel.textContent = 'Файли готові. Запуск камери...';
+      preloadProgress.hidden = true;
+      preloadError.hidden = true;
+      preloadRetry.hidden = true;
+      arStarted = true;
+      // SLAM на iOS потребує дозволу на датчики руху, а його можна
+      // запитати лише після дотику користувача - показуємо кнопку
+      if (slamEnabled && needsMotionPermission()) {
+        preloadLabel.textContent = 'Режим SLAM: потрібен доступ до датчиків руху.';
+        preloadRetry.textContent = 'Почати';
+        preloadRetry.hidden = false;
+        motionPermissionPending = true;
+        return;
+      }
+      launchXR();
+    }
+
+    let motionPermissionPending = false;
+
+    function needsMotionPermission() {
+      return typeof DeviceMotionEvent !== 'undefined' &&
+        typeof DeviceMotionEvent.requestPermission === 'function';
+    }
+
+    async function requestMotionPermission() {
+      motionPermissionPending = false;
+      preloadRetry.hidden = true;
+      preloadLabel.textContent = 'Запуск камери...';
+      try {
+        const results = await Promise.all([
+          DeviceMotionEvent.requestPermission(),
+          typeof DeviceOrientationEvent !== 'undefined' &&
+            typeof DeviceOrientationEvent.requestPermission === 'function'
+            ? DeviceOrientationEvent.requestPermission()
+            : 'granted'
+        ]);
+        if (results.some(result => result !== 'granted')) {
+          showCameraError('Доступ до датчиків руху не надано. Дозвольте його або вимкніть SLAM у налаштуваннях.');
+          return;
+        }
+      } catch (error) {
+        showCameraError(error.message);
+        console.error('Unable to request motion permission.', error);
+        return;
+      }
+      launchXR();
+    }
+
+    function launchXR() {
+      // xr.js вантажиться async: компонент xrweb з'являється лише після xrloaded
+      if (window.XR8) startXR();
+      else window.addEventListener('xrloaded', startXR, { once: true });
+    }
+
+    async function startXR() {
+      try {
+        const response = await fetch('./image-targets/bottle-tag.json', {
+          headers: { 'ngrok-skip-browser-warning': '1' }
+        });
+        if (!response.ok) throw new Error(`image-targets/bottle-tag.json: HTTP ${response.status}`);
+        const targetData = await response.json();
+        XR8.XrController.configure({ imageTargetData: [targetData] });
+        if (scene.hasAttribute('xrweb')) scene.removeAttribute('xrweb');
+        scene.setAttribute('xrweb', `disableWorldTracking: ${!slamEnabled}`);
+      } catch (error) {
+        showCameraError(error.message);
+        console.error('Unable to start 8th Wall.', error);
+      }
+    }
+
+    function showCameraError(message) {
+      arStarted = false;
+      preloadOverlay.hidden = false;
+      preloadProgress.hidden = true;
+      preloadLabel.textContent = 'Не вдалося запустити камеру.';
+      preloadError.textContent = message || 'Перевірте дозвіл на використання камери.';
+      preloadError.hidden = false;
+      preloadRetry.textContent = 'Повторити запуск камери';
+      preloadRetry.hidden = false;
+    }
+
+    preloadRetry.addEventListener('click', () => {
+      if (motionPermissionPending) requestMotionPermission();
+      else if (assetsReady) startAR();
+      else preloadMedia();
+    });
+
+    soundToggle.addEventListener('click', () => {
+      soundEnabled = !soundEnabled;
+      sequenceVideos.forEach(video => {
+        video.muted = !soundEnabled;
+      });
+      soundToggle.textContent = soundEnabled ? 'Вимкнути звук' : 'Увімкнути звук';
+      soundToggle.setAttribute('aria-pressed', String(soundEnabled));
+      if (markerVisible && side === 'front') playSequence(cards.indexOf(activeCard));
+    });
+
+    // події рушія 8th Wall
+    scene.addEventListener('realityready', () => {
+      preloadOverlay.hidden = true;
+      soundToggle.hidden = false;
+    });
+    scene.addEventListener('realityerror', event => {
+      const detail = event.detail || {};
+      const message = detail.error?.message || detail.error ||
+        (detail.isDeviceBrowserCompatible === false ? 'Цей браузер не підтримує AR.' : '');
+      console.error('8th Wall reality error.', detail);
+      showCameraError(String(message || ''));
+    });
+
+    function run(action) {
+      if (isTransitioning) return;
+      isTransitioning = true;
+      transitionMode = action === 'nextSet' || action === 'prevSet' ? 'sequential' : 'crossfade';
+      const outgoingVideo = sequenceVideos[setIdx];
+      const outgoingSide = side;
+      actions[action]();
+      const outgoingCard = activeCard;
+      const outgoingIndex = cards.indexOf(outgoingCard);
+      transitionTarget = cards.find(card => card !== activeCard);
+      const incomingIndex = cards.indexOf(transitionTarget);
+      stopSequence();
+      render(transitionTarget);
+      outgoingCard.setAttribute('position', '0 0 -0.001');
+      transitionTarget.setAttribute('position', '0 0 0');
+      sequenceCards[outgoingIndex].setAttribute('position', '0 0 -0.0005');
+      sequenceCards[incomingIndex].setAttribute('position', '0 0 0.001');
+      if (transitionMode === 'sequential') {
+        transitionTarget.setAttribute('material', 'opacity', 0);
+        sequenceCards[incomingIndex].setAttribute('material', 'opacity', 0);
+        animateFade(outgoingCard, 'fadeout', outgoingSide === 'back' ? 1 : 0, 0, 120);
+        animateFade(sequenceCards[outgoingIndex], 'fadeout', outgoingSide === 'front' ? 1 : 0, 0, 120);
+        window.setTimeout(async () => {
+          if (transitionMode !== 'sequential' || !transitionTarget) return;
+          try {
+            await resetSequence(outgoingVideo);
+          } catch (error) {
+            console.error('Unable to reset the outgoing video.', error);
+          }
+          if (transitionMode !== 'sequential' || !transitionTarget) return;
+          const nextIndex = cards.indexOf(transitionTarget);
+          sequenceCards[cards.indexOf(activeCard)].setAttribute('material', 'opacity', 0);
+          animateFade(transitionTarget, 'fadein', 0, side === 'back' ? 1 : 0, 120);
+          animateFade(sequenceCards[nextIndex], 'fadein', 0, side === 'front' ? 1 : 0, 120);
+        }, 130);
+      } else {
+        animateFade(outgoingCard, 'fadeout', outgoingSide === 'back' ? 1 : 0, 0);
+        animateFade(transitionTarget, 'fadein', 0, side === 'back' ? 1 : 0);
+        animateFade(sequenceCards[outgoingIndex], 'fadeout', outgoingSide === 'front' ? 1 : 0, 0);
+        animateFade(sequenceCards[incomingIndex], 'fadein', 0, side === 'front' ? 1 : 0);
+      }
+    }
+
+    cards.forEach(card => {
+      card.addEventListener('click', () => run('flip'));
+      card.addEventListener('animationcomplete__fadein', () => {
+        if (card !== transitionTarget) return;
+        activeCard = card;
+        transitionTarget = null;
+        isTransitioning = false;
+        transitionMode = null;
+        if (side === 'back') {
+          resetSequence().catch(error => {
+            console.error('Unable to reset the current video.', error);
+          });
+        }
+        else if (markerVisible) playSequence(cards.indexOf(activeCard));
+      });
+    });
+
+    sequenceCards.forEach(card => {
+      card.addEventListener('click', () => run('flip'));
+    });
+
+    // ---- видимість маркера ----
+    target.addEventListener('targetFound', () => {
+      markerVisible = true;
+      if (!isTransitioning && side === 'front') playSequence(cards.indexOf(activeCard));
+    });
+    target.addEventListener('targetLost',  () => {
+      markerVisible = false;
+      stopSequence();
+    });
+
+    // ---- свайп ----
+    const MIN_DIST = 40; // px
+    let startX = 0, startY = 0, tracking = false;
+    let activePointerId = null;
+    let suppressClickUntil = 0;
+
+    document.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      tracking = true;
+      activePointerId = e.pointerId;
+      startX = e.clientX;
+      startY = e.clientY;
+    });
+
+    document.addEventListener('pointerup', (e) => {
+      if (!tracking || e.pointerId !== activePointerId) return;
+      tracking = false;
+      activePointerId = null;
+      if (!markerVisible) return;
+
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+      if (Math.max(Math.abs(dx), Math.abs(dy)) < MIN_DIST) return;
+
+      const dir = Math.abs(dx) > Math.abs(dy)
+        ? (dx < 0 ? 'left' : 'right')
+        : (dy < 0 ? 'up' : 'down');
+
+      const action = SWIPE_ACTIONS[dir];
+      if (action) {
+        suppressClickUntil = Date.now() + 500;
+        run(action);
+      }
+    });
+
+    document.addEventListener('pointercancel', () => {
+      tracking = false;
+      activePointerId = null;
+    });
+
+    cards.forEach(card => {
+      card.addEventListener('click', event => {
+        if (Date.now() >= suppressClickUntil) return;
+        event.preventDefault();
+        event.stopPropagation();
+      }, true);
+    });
+
+    scene.addEventListener('loaded', () => {
+      if (!trackingSettings) initializeTrackingSettings();
+      render(activeCard);
+      preloadProgress.hidden = false;
+      preloadMedia();
+    });
+  </script>
+</body>
+</html>
