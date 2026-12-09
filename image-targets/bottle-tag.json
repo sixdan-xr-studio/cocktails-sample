@@ -1,13 +1,13 @@
 {
   "type": "PLANAR",
   "properties": {
-    "top": 576,
+    "top": 288,
     "left": 0,
-    "width": 1188,
-    "height": 1584,
+    "width": 594,
+    "height": 792,
     "isRotated": false,
-    "originalWidth": 1188,
-    "originalHeight": 2160
+    "originalWidth": 594,
+    "originalHeight": 1080
   },
   "imagePath": "image-targets/bottle-tag_luminance.jpg",
   "metadata": null,

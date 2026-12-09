@@ -287,12 +287,12 @@
               raycaster="far: 10000; objects: .clickable"></a-camera>
 
     <!-- сирий трекінг 8th Wall: з нього лише читається поза.
-         Ціль image-targets/bottle-tag.json (Marker20.png, низ 1188x1584): висота = 1, ширина = 0.75 -->
+         Ціль image-targets/bottle-tag.json (NewMarker.jpg, низ 594x792): висота = 1, ширина = 0.75 -->
     <a-entity id="target" xr-image-target="name: bottle-tag"></a-entity>
 
     <!-- стабілізований корінь: сюди переїхав весь контент -->
     <a-entity id="stable-root" pose-stabilizer="source: #target">
-      <!-- картка по центру QR: зсув і масштаб пораховані з координат QR у Marker20.png
+      <!-- картка по центру QR: зсув і масштаб пораховані з координат QR у NewMarker.jpg
            (1.6 x ширина QR / висота цілі = 0.47) -->
       <a-entity id="container" position="0.0035 -0.0691 0" scale="0.47 0.47 0.47">
         <a-image id="card-a" class="clickable" src="#1_1_back"
