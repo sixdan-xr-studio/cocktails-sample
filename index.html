@@ -4,6 +4,79 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>AR</title>
+  <script>
+    // Журнал: перехоплює console.*, глобальні помилки та відхилені проміси,
+    // тримає останні MAX записів і показує їх у панелі #log-list.
+    (function () {
+      const MAX = 400;
+      const entries = [];
+      let listEl = null;
+      const format = value => {
+        if (value instanceof Error) return value.stack || `${value.name}: ${value.message}`;
+        if (value && typeof value === 'object') {
+          try { return JSON.stringify(value); } catch (error) { return String(value); }
+        }
+        return String(value);
+      };
+      const lineOf = entry => `${entry.time.toFixed(2)} ${entry.level.toUpperCase()} ${entry.text}`;
+      function appendRow(entry) {
+        const row = document.createElement('div');
+        row.className = `log-row log-${entry.level}`;
+        row.textContent = lineOf(entry);
+        const atBottom = listEl.scrollTop + listEl.clientHeight >= listEl.scrollHeight - 8;
+        listEl.appendChild(row);
+        if (atBottom) listEl.scrollTop = listEl.scrollHeight;
+      }
+      function add(level, args) {
+        const entry = {
+          time: performance.now() / 1000,
+          level,
+          text: Array.from(args).map(format).join(' ')
+        };
+        entries.push(entry);
+        if (entries.length > MAX) {
+          entries.shift();
+          if (listEl && listEl.firstChild) listEl.firstChild.remove();
+        }
+        if (listEl) appendRow(entry);
+      }
+      ['log', 'info', 'warn', 'error'].forEach(level => {
+        const original = console[level].bind(console);
+        console[level] = (...args) => {
+          original(...args);
+          add(level, args);
+        };
+      });
+      window.addEventListener('error', event => {
+        if (event.target && event.target !== window) {
+          add('error', [`Resource failed: ${event.target.currentSrc || event.target.src || event.target.tagName}`]);
+        } else {
+          add('error', [`${event.message} @ ${event.filename}:${event.lineno}:${event.colno}`,
+            event.error || '']);
+        }
+      }, true);
+      window.addEventListener('unhandledrejection', event => {
+        add('error', ['Unhandled rejection:', event.reason]);
+      });
+      window.appLog = {
+        info: (...args) => console.info('[app]', ...args),
+        warn: (...args) => console.warn('[app]', ...args),
+        error: (...args) => console.error('[app]', ...args),
+        attach(element) {
+          listEl = element;
+          listEl.textContent = '';
+          entries.forEach(appendRow);
+          listEl.scrollTop = listEl.scrollHeight;
+        },
+        clear() {
+          entries.length = 0;
+          if (listEl) listEl.textContent = '';
+        },
+        text: () => entries.map(lineOf).join('\n')
+      };
+      window.appLog.info(`Start. UA: ${navigator.userAgent}`);
+    })();
+  </script>
   <!-- 8th Wall: 8-Frame (A-Frame від 8th Wall) + рушій XR (Image Targets) -->
   <script crossorigin="anonymous" src="./external/8frame-1.5.0.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/@8thwall/engine-binary@1/dist/xr.js" async crossorigin="anonymous" data-preload-chunks="slam"></script>
@@ -36,6 +109,7 @@
         obj.visible = true;
         if (!this.found) {
           this.found = true;
+          console.info(`[xr-image-target] found ${detail.name}, scale=${detail.scale}`);
           this.el.emit('targetFound');
         }
       },
@@ -44,10 +118,17 @@
         this.el.object3D.visible = false;
         if (this.found) {
           this.found = false;
+          console.info(`[xr-image-target] lost ${detail.name}`);
           this.el.emit('targetLost');
         }
       }
     });
+
+    function isFinitePose(position, quaternion, scale) {
+      return [position.x, position.y, position.z,
+              quaternion.x, quaternion.y, quaternion.z, quaternion.w,
+              scale.x, scale.y, scale.z].every(Number.isFinite);
+    }
 
     // Стабілізатор пози: читає "сиру" позу з source (xr-image-target)
     // і віддає згладжену позу своїм дітям. Адаптивне згладжування (без заморожування,
@@ -89,6 +170,18 @@
         if (input.matrixAutoUpdate) input.updateMatrix();   // demo-режим
         input.matrix.decompose(this.rawPos, this.rawQuat, this.rawScale);
 
+        // некоректна поза від рушія (NaN / Infinity) отруїла б згладжену позу
+        // назавжди - пропускаємо такий кадр
+        if (!isFinitePose(this.rawPos, this.rawQuat, this.rawScale)) {
+          if (!this.badPoseLogged) {
+            this.badPoseLogged = true;
+            console.warn('[pose-stabilizer] Invalid raw pose, frame skipped.',
+              this.rawPos.toArray(), this.rawQuat.toArray(), this.rawScale.toArray());
+          }
+          return;
+        }
+        this.badPoseLogged = false;
+
         if (!this.hasPose) {             // перше (або повторне) знаходження
           this.pos.copy(this.rawPos);
           this.quat.copy(this.rawQuat);
@@ -113,6 +206,11 @@
           this.pos.lerp(this.rawPos, a);
           this.quat.slerp(this.rawQuat, a);
           this.scl.lerp(this.rawScale, a);
+          if (!isFinitePose(this.pos, this.quat, this.scl)) {
+            console.warn('[pose-stabilizer] Smoothed pose became invalid, resetting.');
+            this.hasPose = false;
+            return;
+          }
         }
 
         out.position.copy(this.pos);
@@ -226,6 +324,66 @@
       font: 16px Arial, sans-serif;
     }
     #sound-toggle[hidden] { display: none; }
+    #log-toggle {
+      position: fixed;
+      top: max(60px, calc(env(safe-area-inset-top) + 48px));
+      left: 12px;
+      z-index: 10001;
+      width: 40px;
+      height: 40px;
+      padding: 0;
+      border: 0;
+      border-radius: 50%;
+      background: rgba(15, 15, 15, 0.88);
+      color: #fff;
+      font: bold 11px Arial, sans-serif;
+      touch-action: manipulation;
+    }
+    #log-toggle[aria-expanded="true"] { background: #2d6cdf; }
+    #log-panel {
+      position: fixed;
+      left: 12px;
+      right: 12px;
+      bottom: calc(max(16px, env(safe-area-inset-bottom)) + 60px);
+      z-index: 10001;
+      display: flex;
+      flex-direction: column;
+      max-height: 40vh;
+      border-radius: 8px;
+      background: rgba(0, 0, 0, 0.88);
+      color: #ddd;
+    }
+    #log-panel[hidden] { display: none; }
+    #log-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 6px 8px;
+      border-bottom: 1px solid #333;
+      font: 13px Arial, sans-serif;
+    }
+    #log-header button {
+      padding: 6px 8px;
+      border: 0;
+      border-radius: 5px;
+      background: #444;
+      color: #fff;
+      font: 12px Arial, sans-serif;
+      touch-action: manipulation;
+    }
+    #log-list {
+      overflow-y: auto;
+      padding: 6px 8px;
+      font: 11px/1.35 Menlo, Consolas, monospace;
+      white-space: pre-wrap;
+      word-break: break-word;
+      touch-action: pan-y;
+      -webkit-overflow-scrolling: touch;
+    }
+    .log-info { color: #9fd3ff; }
+    .log-warn { color: #ffd479; }
+    .log-error { color: #ff8a8a; }
   </style>
 </head>
 <body>
@@ -269,6 +427,18 @@
   </div>
 </section>
 <button id="sound-toggle" type="button" aria-pressed="false" hidden>Увімкнути звук</button>
+<button id="log-toggle" type="button" aria-expanded="false" aria-controls="log-panel" aria-label="Показати логи" title="Логи">LOG</button>
+<section id="log-panel" aria-label="Логи" hidden>
+  <div id="log-header">
+    <strong>Логи</strong>
+    <span>
+      <button id="log-copy" type="button">Копіювати</button>
+      <button id="log-clear" type="button">Очистити</button>
+      <button id="log-hide" type="button">Сховати</button>
+    </span>
+  </div>
+  <div id="log-list" role="log"></div>
+</section>
 <!-- xrweb додається з коду (startAR), коли медіа вже завантажене -->
 <a-scene vr-mode-ui="enabled: false"
          device-orientation-permission-ui="enabled: false">
@@ -507,6 +677,45 @@
       window.location.reload();
     });
 
+    // ---- панель логів ----
+    const logToggle = document.getElementById('log-toggle');
+    const logPanel = document.getElementById('log-panel');
+    const logCopy = document.getElementById('log-copy');
+    const LOG_PANEL_KEY = 'logPanelVisible';
+    appLog.attach(document.getElementById('log-list'));
+
+    function setLogPanelVisible(visible, remember = true) {
+      logPanel.hidden = !visible;
+      logToggle.setAttribute('aria-expanded', String(visible));
+      logToggle.setAttribute('aria-label', visible ? 'Сховати логи' : 'Показати логи');
+      if (remember) {
+        try { localStorage.setItem(LOG_PANEL_KEY, visible ? '1' : '0'); } catch (error) { /* сховище недоступне */ }
+      }
+    }
+
+    logToggle.addEventListener('click', () => setLogPanelVisible(logPanel.hidden));
+    document.getElementById('log-hide').addEventListener('click', () => setLogPanelVisible(false));
+    document.getElementById('log-clear').addEventListener('click', () => appLog.clear());
+    logCopy.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(appLog.text());
+        logCopy.textContent = 'Скопійовано';
+      } catch (error) {
+        console.error('Unable to copy logs.', error);
+        logCopy.textContent = 'Помилка';
+      }
+      window.setTimeout(() => { logCopy.textContent = 'Копіювати'; }, 1500);
+    });
+    [logToggle, logPanel].forEach(element => {
+      ['pointerdown', 'pointerup', 'pointercancel'].forEach(eventName => {
+        element.addEventListener(eventName, event => event.stopPropagation());
+      });
+    });
+    let logPanelVisibleBefore = false;
+    try { logPanelVisibleBefore = localStorage.getItem(LOG_PANEL_KEY) === '1'; } catch (error) { /* ігноруємо */ }
+    if (logPanelVisibleBefore) setLogPanelVisible(true, false);
+    appLog.info(`Mode: demo=${demoMode}, slam=${slamEnabled}`);
+
     let panelHiddenBefore = false;
     try { panelHiddenBefore = localStorage.getItem(PANEL_KEY) === '1'; } catch (error) { /* ігноруємо */ }
     if (panelHiddenBefore) setPanelVisible(false, false);
@@ -570,13 +779,18 @@
       sequenceVideos.forEach(video => video.pause());
     }
 
+    // Safari після перемотки на 0 може повернути не рівно 0, а час першого кадру,
+    // а `seeked` для відео на паузі іноді не приходить - тому допуск і тайм-аут
+    const RESET_TOLERANCE = 0.05; // с
+    const RESET_TIMEOUT = 600;    // мс
+
     function resetSequence(video = sequenceVideos[setIdx]) {
       const pendingReset = pendingVideoResets.get(video);
       if (pendingReset) return pendingReset;
 
+      const isAtStart = () => !video.seeking && video.currentTime < RESET_TOLERANCE;
       video.pause();
-      if (video.readyState >= HTMLMediaElement.HAVE_METADATA &&
-          video.currentTime === 0 && !video.seeking) return Promise.resolve();
+      if (video.readyState >= HTMLMediaElement.HAVE_METADATA && isAtStart()) return Promise.resolve();
 
       let resolveReset;
       let rejectReset;
@@ -586,14 +800,21 @@
       });
       pendingVideoResets.set(video, reset);
 
+      const timeout = window.setTimeout(() => {
+        appLog.warn(`Video reset timed out: ${video.id}, currentTime=${video.currentTime}, ` +
+          `readyState=${video.readyState}, seeking=${video.seeking}`);
+        cleanup();
+        resolveReset();
+      }, RESET_TIMEOUT);
       const cleanup = () => {
+        window.clearTimeout(timeout);
         video.removeEventListener('loadedmetadata', seekToStart);
         video.removeEventListener('seeked', finishReset);
         video.removeEventListener('error', failReset);
         pendingVideoResets.delete(video);
       };
       const finishReset = () => {
-        if (video.seeking || video.currentTime !== 0) return;
+        if (!isAtStart()) return;
         cleanup();
         resolveReset();
       };
@@ -603,7 +824,7 @@
       };
       const seekToStart = () => {
         if (video.readyState < HTMLMediaElement.HAVE_METADATA) return;
-        if (video.currentTime === 0 && !video.seeking) {
+        if (isAtStart()) {
           finishReset();
           return;
         }
@@ -685,6 +906,7 @@
         return;
       }
 
+      appLog.info(`Media preloaded: ${total} files.`);
       assetsReady = true;
       startAR();
     }
@@ -778,6 +1000,7 @@
         if (!response.ok) throw new Error(`image-targets/bottle-tag.json: HTTP ${response.status}`);
         const targetData = await response.json();
         XR8.XrController.configure({ imageTargetData: [targetData] });
+        appLog.info(`Starting 8th Wall (world tracking: ${slamEnabled}).`);
         if (scene.hasAttribute('xrweb')) scene.removeAttribute('xrweb');
         scene.setAttribute('xrweb', `disableWorldTracking: ${!slamEnabled}`);
       } catch (error) {
@@ -798,7 +1021,8 @@
     }
 
     preloadRetry.addEventListener('click', () => {
-      if (motionPermissionPending) requestMotionPermission();
+      if (graphicsLost) window.location.reload();
+      else if (motionPermissionPending) requestMotionPermission();
       else if (assetsReady) startAR();
       else preloadMedia();
     });
@@ -815,6 +1039,7 @@
 
     // події рушія 8th Wall
     scene.addEventListener('realityready', () => {
+      appLog.info('8th Wall reality ready.');
       preloadOverlay.hidden = true;
       soundToggle.hidden = false;
     });
@@ -826,13 +1051,54 @@
       showCameraError(String(message || ''));
     });
 
+    // Страховка: якщо перехід не завершився (анімація не дійшла / відео не
+    // перемоталось), примусово виставляємо кінцевий стан, інакше обидві картки
+    // лишаються прозорими, а isTransitioning блокує всі наступні дії.
+    const TRANSITION_WATCHDOG = 2000; // мс
+    let transitionWatchdog = 0;
+
+    function finishTransition(card) {
+      if (card !== transitionTarget) return;
+      window.clearTimeout(transitionWatchdog);
+      activeCard = card;
+      transitionTarget = null;
+      isTransitioning = false;
+      transitionMode = null;
+      if (side === 'back') {
+        resetSequence().catch(error => {
+          console.error('Unable to reset the current video.', error);
+        });
+      }
+      else if (markerVisible) playSequence(cards.indexOf(activeCard));
+    }
+
+    function forceFinishTransition() {
+      const card = transitionTarget;
+      if (!card) return;
+      appLog.warn(`Transition watchdog fired (mode=${transitionMode}, set=${sets[setIdx]}, side=${side}); forcing final state.`);
+      const incomingIndex = cards.indexOf(card);
+      cards.forEach((item, index) => {
+        [item, sequenceCards[index]].forEach(element => {
+          element.removeAttribute('animation__fadein');
+          element.removeAttribute('animation__fadeout');
+        });
+        const isIncoming = index === incomingIndex;
+        item.setAttribute('material', 'opacity', isIncoming && side === 'back' ? 1 : 0);
+        sequenceCards[index].setAttribute('material', 'opacity', isIncoming && side === 'front' ? 1 : 0);
+      });
+      finishTransition(card);
+    }
+
     function run(action) {
       if (isTransitioning) return;
       isTransitioning = true;
+      window.clearTimeout(transitionWatchdog);
+      transitionWatchdog = window.setTimeout(forceFinishTransition, TRANSITION_WATCHDOG);
       transitionMode = action === 'nextSet' || action === 'prevSet' ? 'sequential' : 'crossfade';
       const outgoingVideo = sequenceVideos[setIdx];
       const outgoingSide = side;
       actions[action]();
+      appLog.info(`Action ${action}: set=${sets[setIdx]}, side=${side}`);
       const outgoingCard = activeCard;
       const outgoingIndex = cards.indexOf(outgoingCard);
       transitionTarget = cards.find(card => card !== activeCard);
@@ -871,19 +1137,7 @@
 
     cards.forEach(card => {
       card.addEventListener('click', () => run('flip'));
-      card.addEventListener('animationcomplete__fadein', () => {
-        if (card !== transitionTarget) return;
-        activeCard = card;
-        transitionTarget = null;
-        isTransitioning = false;
-        transitionMode = null;
-        if (side === 'back') {
-          resetSequence().catch(error => {
-            console.error('Unable to reset the current video.', error);
-          });
-        }
-        else if (markerVisible) playSequence(cards.indexOf(activeCard));
-      });
+      card.addEventListener('animationcomplete__fadein', () => finishTransition(card));
     });
 
     sequenceCards.forEach(card => {
@@ -899,6 +1153,43 @@
       markerVisible = false;
       stopSequence();
     });
+
+    // ---- повернення з фону: ОС ставить відео на паузу ----
+    document.addEventListener('visibilitychange', () => {
+      appLog.info(`Visibility: ${document.visibilityState}`);
+      if (document.hidden) stopSequence();
+      else if (markerVisible && side === 'front' && !isTransitioning) {
+        playSequence(cards.indexOf(activeCard));
+      }
+    });
+
+    // ---- втрата WebGL-контексту (нестача пам'яті, фон на iOS) ----
+    let graphicsLost = false;
+
+    function watchGraphicsContext() {
+      const canvas = scene.canvas;
+      if (!canvas) {
+        appLog.warn('Scene canvas is not available; WebGL context loss is not monitored.');
+        return;
+      }
+      canvas.addEventListener('webglcontextlost', event => {
+        event.preventDefault();
+        graphicsLost = true;
+        stopSequence();
+        console.error('WebGL context lost.');
+        preloadOverlay.hidden = false;
+        preloadProgress.hidden = true;
+        preloadLabel.textContent = 'Графіку втрачено (браузер звільнив пам’ять).';
+        preloadError.textContent = 'Перезавантажте сторінку, щоб продовжити.';
+        preloadError.hidden = false;
+        preloadRetry.textContent = 'Перезавантажити';
+        preloadRetry.disabled = false;
+        preloadRetry.hidden = false;
+      });
+      canvas.addEventListener('webglcontextrestored', () => {
+        appLog.info('WebGL context restored.');
+      });
+    }
 
     // ---- свайп ----
     const MIN_DIST = 40; // px
@@ -949,6 +1240,8 @@
     });
 
     scene.addEventListener('loaded', () => {
+      appLog.info('Scene loaded.');
+      watchGraphicsContext();
       if (!trackingSettings) initializeTrackingSettings();
       render(activeCard);
       preloadProgress.hidden = false;
